@@ -1,22 +1,67 @@
-name: goreleaser
+name: Release
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
+# Every merge to main releases the next patch version. For a minor or major version,
+# push its tag by hand; later merges count up from there.
 on:
   push:
-    # run only against tags
-    tags:
-      - "*"
+    branches: [main]
+    tags: ["v*"]
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
-  goreleaser:
+  tag:
+    name: Tag
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # One at a time, so that two merges never pick the same version.
+    concurrency:
+      group: release-tag
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install svu
+        if: github.ref_type == 'branch'
+        uses: flanksource/deps@c256a6b28d225cdf6ab1a86af8f2bf2d74696701 # v1.0.63
+        with:
+          tools: |
+            svu
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the next patch version
+        id: tag
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A rerun after a failed release reuses the tag it already made.
+          tag=$(git tag --points-at HEAD --list "v*" --sort=-v:refname | head -n 1)
+          if [ -z "$tag" ]; then
+            tag=$(svu patch --tag.mode all --tag.pattern "v*")
+            git tag "$tag"
+            git push origin "refs/tags/$tag"
+          fi
+          echo "Releasing $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  goreleaser:
+    name: Release
+    needs: tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,4 +90,5 @@ jobs:
           version: v2.17.0
           args: release --clean
         env:
+          GORELEASER_CURRENT_TAG: ${{ needs.tag.outputs.tag }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

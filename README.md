@@ -1,6 +1,3 @@
-| `metrics_address` | `:7979` | Address that serves `/health` when `-once` is not set |
-| `zones[].owner` | | Marks the records dns-sync creates. Required for all targets except `file` and `inmemory` |
-| `sync.max_deletes` | `5` | Change nothing in a target if that would delete more record sets than this. `0` allows none |
 # dns-sync
 
 dns-sync makes the DNS records in one or more targets match a source. Sources and targets can be BIND zone files or DNS providers, using the providers from [external-dns](https://github.com/kubernetes-sigs/external-dns). It can run once or keep syncing on an interval.
@@ -13,6 +10,8 @@ dns-sync makes the DNS records in one or more targets match a source. Sources an
 ```sh
 go install github.com/flanksource/dns-sync/cmd/dns-sync@latest
 ```
+
+Or use the image, `ghcr.io/flanksource/dns-sync:<version>`, with your config mounted at `/app/config.yaml`.
 
 Or build from a checkout, which creates `bin/dns-sync`:
 
@@ -210,10 +209,13 @@ Run `dns-sync -help` for this list with examples.
 | Setting | Default | Description |
 | --- | --- | --- |
 | `sync.interval` | `5m` | Time between syncs when `-once` is not set |
-| `sync.delete_orphaned` | `false` | Delete records in the zone that are in the target but not in the source |
+| `metrics_address` | `:7979` | Address that serves `/health` when `-once` is not set |
+| `sync.delete_orphaned` | `false` | Delete records in the zone that are in the target but not in the source. In cloud targets, only records that dns-sync created |
+| `sync.max_deletes` | `5` | Change nothing in a target if that would delete more record sets than this. `0` allows none |
 | `sync.dry_run` | `false` | Log the planned changes without applying them. Same as `-dry-run` |
 | `sync.record_ttl` | `300` | TTL in seconds for every record. TTLs in the source are not used |
 | `zones[].name` | | Domain to sync, including subdomains. Records outside it are ignored in the source and the target |
+| `zones[].owner` | | Marks the records dns-sync creates. Required for all targets except `file` and `inmemory` |
 | `zones[].source` | | One provider to read from |
 | `zones[].source.domainFilter.filters` | `name` | Domains to sync, if different from `name`. Also limits which provider zones are read |
 | `zones[].source.recordFilter.zoneids` | all zones | Provider zone IDs to use. Not applied to Route53 |
@@ -247,3 +249,5 @@ make build
 make test
 make lint
 ```
+
+Every merge to `main` releases the next patch version: binaries, Linux packages and the image. To release a minor or major version, push its tag, such as `v0.1.0`.
