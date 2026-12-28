@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	wwwRecord = "www.example.com A 192.0.2.80"
-	wwwMark   = "_dns-sync-a.www.example.com"
+	wwwRecord    = "www.example.com A 192.0.2.80"
+	newWWWRecord = "www.example.com A 192.0.2.81"
+	wwwMark      = "_dns-sync-a.www.example.com"
 )
 
 // fakeCloudflare rejects duplicate records and CNAME conflicts like the real API.
@@ -175,7 +176,7 @@ func TestCloudflareSync(t *testing.T) {
 		`example.com TXT say "hi"; ok`,
 		"example.com TXT v=spf1 -all",
 		wwwRecord,
-		"www.example.com A 192.0.2.81",
+		newWWWRecord,
 	}, fake.state("z1", false))
 	assert.Equal(t, []string{
 		"_dns-sync-a._wildcard.w.example.com",
@@ -202,7 +203,7 @@ func TestCloudflareSync(t *testing.T) {
 	assert.Equal(t, []string{
 		"c.example.com A 192.0.2.3",
 		"example.com A 192.0.2.1",
-		"www.example.com A 192.0.2.81",
+		newWWWRecord,
 		"www.example.com A 192.0.2.82",
 	}, fake.state("z1", false))
 	assert.Equal(t, []string{"_dns-sync-a.c.example.com", "_dns-sync-a.example.com", wwwMark}, fake.state("z1", true))

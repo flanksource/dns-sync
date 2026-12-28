@@ -144,6 +144,20 @@ The token can also come from the config, for example from a Kubernetes secret. I
           key: token
 ```
 
+To avoid storing a token at all, exchange the pod's Kubernetes identity for a short-lived one (OAuth 2.0 token exchange). The token file must be under `/var/run/secrets`, and the token URL must use https:
+
+```yaml
+    api_token:
+      valueFrom:
+        oidc:
+          identity:
+            serviceAccount:
+              tokenFile: /var/run/secrets/tokens/access
+          exchange:
+            tokenURL: https://tokens.example.com/token
+            audience: dns-sync
+```
+
 If the token cannot list zones, set the zone ID in `source.recordFilter.zoneids`.
 
 ### Azure DNS
