@@ -1,3 +1,4 @@
+// Command dns-sync makes the DNS records in one or more targets match a source.
 package main
 
 import (

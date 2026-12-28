@@ -1,3 +1,4 @@
+// Package config defines and loads the dns-sync configuration.
 package config
 
 import (
@@ -153,6 +154,7 @@ func (p ProviderConfig) String() string {
 	return "Unknown"
 }
 
+// FileProviderConfig contains settings for BIND zone files
 type FileProviderConfig struct {
 	// Path to the file containing DNS records
 	Path string `yaml:"path" json:"path"`
@@ -194,7 +196,7 @@ type ZoneConfig struct {
 
 // Load reads and parses the configuration file
 func Load(configFile string) (*Config, error) {
-	data, err := os.ReadFile(configFile)
+	data, err := os.ReadFile(configFile) // #nosec G304 -- the operator chooses the config file
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}

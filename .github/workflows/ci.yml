@@ -12,6 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      checks: write
     strategy:
       matrix:
         go-version: ["1.27.5"]
@@ -41,26 +42,19 @@ jobs:
       - name: Verify dependencies
         run: go mod verify
 
-      - name: Run go vet
-        run: go vet ./...
-
-      - name: Run go fmt
-        run: |
-          fmt_output=$(go fmt ./...)
-          if [ -n "$fmt_output" ]; then
-            echo "The following files need formatting:"
-            echo "$fmt_output"
-            exit 1
-          fi
-
       - name: Run tests
-        run: make test
+        uses: flanksource/gavel@b7867c3e1a16b487a4e804507a418256ed0c6ff5 # v0.0.280
+        with:
+          args: test --timeout 15m
+          version: v0.0.280
+          artifact-name: gavel-test-results
 
   lint:
     name: Lint
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      checks: write
     steps:
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -70,12 +64,12 @@ jobs:
         with:
           go-version: "1.27.5"
 
-      - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@1e7e51e771db61008b38414a730f564565cf7c20 # v9.2.0
+      - name: Run linters
+        uses: flanksource/gavel@b7867c3e1a16b487a4e804507a418256ed0c6ff5 # v0.0.280
         with:
-          version: v2.11.4
-          args: --timeout=5m
-          only-new-issues: true
+          args: lint --timeout 15m
+          version: v0.0.280
+          artifact-name: gavel-lint-results
 
   security:
     name: Security Scan

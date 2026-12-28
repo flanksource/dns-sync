@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/flanksource/dns-sync/config"
@@ -12,7 +13,10 @@ import (
 	"sigs.k8s.io/external-dns/plan"
 )
 
-const testDomain = "example.com"
+const (
+	testDomain = "example.com"
+	thirdMX    = "30 mail3.example.com"
+)
 
 func TestFileProvider_Records(t *testing.T) {
 	// Create a temporary zone file
@@ -41,17 +45,12 @@ _sip._tcp       IN      SRV     10 5 5060 sip.example.com.
 test            300     IN      A       192.168.1.30
 `
 
-	tmpfile, err := os.CreateTemp("", "test-zone-*.txt")
-	require.NoError(t, err)
-	defer os.Remove(tmpfile.Name())
-
-	_, err = tmpfile.WriteString(zoneContent)
-	require.NoError(t, err)
-	tmpfile.Close()
+	path := filepath.Join(t.TempDir(), "zone")
+	require.NoError(t, os.WriteFile(path, []byte(zoneContent), 0o600))
 
 	// Create file provider
 	config := config.FileProviderConfig{
-		Path: tmpfile.Name(),
+		Path: path,
 	}
 
 	domainFilter := endpoint.NewDomainFilter([]string{})
@@ -71,10 +70,11 @@ test            300     IN      A       192.168.1.30
 	for _, record := range records {
 		switch record.RecordType {
 		case "A":
-			if record.DNSName == "www.example.com" {
+			switch record.DNSName {
+			case "www.example.com":
 				assert.Equal(t, []string{"192.168.1.10"}, []string(record.Targets))
 				foundA = true
-			} else if record.DNSName == "test.example.com" {
+			case "test.example.com":
 				assert.Equal(t, []string{"192.168.1.30"}, []string(record.Targets))
 				assert.Equal(t, endpoint.TTL(300), record.RecordTTL)
 			}
@@ -133,17 +133,12 @@ $TTL 3600
 @               IN      MX      30 mail3.example.com.
 `
 
-	tmpfile, err := os.CreateTemp("", "test-mx-zone-*.txt")
-	require.NoError(t, err)
-	defer os.Remove(tmpfile.Name())
-
-	_, err = tmpfile.WriteString(zoneContent)
-	require.NoError(t, err)
-	tmpfile.Close()
+	path := filepath.Join(t.TempDir(), "zone")
+	require.NoError(t, os.WriteFile(path, []byte(zoneContent), 0o600))
 
 	// Create file provider
 	config := config.FileProviderConfig{
-		Path: tmpfile.Name(),
+		Path: path,
 	}
 
 	domainFilter := endpoint.NewDomainFilter([]string{})
@@ -169,7 +164,7 @@ $TTL 3600
 	expectedMX := map[string]bool{
 		"10 mail1.example.com": false,
 		"20 mail2.example.com": false,
-		"30 mail3.example.com": false,
+		thirdMX:                false,
 	}
 
 	for _, mx := range mxRecords {
@@ -208,17 +203,12 @@ $TTL 3600
 @               IN      MX      20 mail2.example.com.
 `
 
-	tmpfile, err := os.CreateTemp("", "test-mx-changes-*.txt")
-	require.NoError(t, err)
-	defer os.Remove(tmpfile.Name())
-
-	_, err = tmpfile.WriteString(zoneContent)
-	require.NoError(t, err)
-	tmpfile.Close()
+	path := filepath.Join(t.TempDir(), "zone")
+	require.NoError(t, os.WriteFile(path, []byte(zoneContent), 0o600))
 
 	// Create file provider
 	config := config.FileProviderConfig{
-		Path: tmpfile.Name(),
+		Path: path,
 	}
 
 	domainFilter := endpoint.NewDomainFilter([]string{})
@@ -228,9 +218,9 @@ $TTL 3600
 
 	// Test adding a new MX record
 	newMXRecord := &endpoint.Endpoint{
-		DNSName:    "example.com",
+		DNSName:    testDomain,
 		RecordType: "MX",
-		Targets:    []string{"30 mail3.example.com"},
+		Targets:    []string{thirdMX},
 		RecordTTL:  endpoint.TTL(3600),
 	}
 
@@ -238,7 +228,7 @@ $TTL 3600
 		Create: []*endpoint.Endpoint{newMXRecord},
 	}
 
-	err = provider.ApplyChanges(ctx, changes)
+	err := provider.ApplyChanges(ctx, changes)
 	require.NoError(t, err)
 
 	// Verify the new MX record was added
@@ -247,7 +237,7 @@ $TTL 3600
 
 	var mxRecords []*endpoint.Endpoint
 	for _, record := range records {
-		if record.RecordType == "MX" && record.DNSName == "example.com" {
+		if record.RecordType == "MX" && record.DNSName == testDomain {
 			mxRecords = append(mxRecords, record)
 		}
 	}
@@ -256,7 +246,7 @@ $TTL 3600
 
 	// Test deleting a specific MX record (should only delete the one with priority 20)
 	deleteMXRecord := &endpoint.Endpoint{
-		DNSName:    "example.com",
+		DNSName:    testDomain,
 		RecordType: "MX",
 		Targets:    []string{"20 mail2.example.com"},
 		RecordTTL:  endpoint.TTL(3600),
@@ -275,7 +265,7 @@ $TTL 3600
 
 	mxRecords = []*endpoint.Endpoint{}
 	for _, record := range records {
-		if record.RecordType == "MX" && record.DNSName == "example.com" {
+		if record.RecordType == "MX" && record.DNSName == testDomain {
 			mxRecords = append(mxRecords, record)
 		}
 	}
@@ -285,7 +275,7 @@ $TTL 3600
 	// Verify the remaining records are correct
 	expectedMX := map[string]bool{
 		"10 mail1.example.com": false,
-		"30 mail3.example.com": false,
+		thirdMX:                false,
 	}
 
 	for _, mx := range mxRecords {

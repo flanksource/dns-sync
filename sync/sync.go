@@ -1,3 +1,4 @@
+// Package sync makes the records in DNS targets match a source.
 package sync
 
 import (
@@ -20,6 +21,7 @@ type Synchronizer struct {
 	health health
 }
 
+// NewSynchronizer returns a synchronizer for the zones in config.
 func NewSynchronizer(config config.Config) *Synchronizer {
 	for _, zone := range config.Zones {
 		if len(zone.RecordFilter.IncludeTypes) == 0 {
@@ -63,8 +65,8 @@ func (s *Synchronizer) Start(ctx context.Context) error {
 	}
 }
 
+// Once syncs all zones a single time and returns the planned changes per zone and target.
 func (s *Synchronizer) Once(ctx context.Context) (map[string]map[config.TargetConfig]*plan.Changes, error) {
-	// Perform a single synchronization of all zones
 	return s.syncAllZones(ctx)
 }
 
