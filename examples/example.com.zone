@@ -1,0 +1,20 @@
+$ORIGIN example.com.
+$TTL 3600
+
+; SOA and NS are parsed but left out of the sync by include_types:
+; each DNS provider manages its own.
+@       IN  SOA    ns1.example.com. admin.example.com. (
+                   2025010101 ; serial
+                   3600       ; refresh
+                   1800       ; retry
+                   604800     ; expire
+                   300 )      ; minimum
+@       IN  NS     ns1.example.com.
+
+@       IN  A      192.0.2.10
+@       IN  MX     10 mail.example.com.
+@       IN  TXT    "v=spf1 mx -all"
+www     IN  CNAME  example.com.
+mail    IN  A      192.0.2.21
+mail    IN  A      192.0.2.20
+api     IN  AAAA   2001:db8::30

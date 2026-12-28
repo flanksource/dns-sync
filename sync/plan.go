@@ -1,288 +1,220 @@
-/*
-Copyright 2017 The Kubernetes Authors.
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-*/
-
 package sync
 
 import (
 	"fmt"
+	"net/netip"
+	"slices"
 	"strings"
 
-	log "github.com/sirupsen/logrus"
-
+	"github.com/flanksource/dns-sync/config/providers"
 	"sigs.k8s.io/external-dns/endpoint"
 	"sigs.k8s.io/external-dns/plan"
 )
 
-// PropertyComparator is used in Plan for comparing the previous and current custom annotations.
-type PropertyComparator func(name string, previous string, current string) bool
-
-// planKey is a key for a row in `planTable`.
-type planKey struct {
-	dnsName       string
+// recordKey identifies a record set: all values with the same name and type.
+type recordKey struct {
+	name          string
+	recordType    string
 	setIdentifier string
 }
 
-// planTable is a supplementary struct for Plan
-// each row correspond to a planKey -> (current records + all desired records)
-//
-//	planTable (-> = target)
-//	--------------------------------------------------------------
-//	DNSName | Current record       | Desired Records             |
-//	--------------------------------------------------------------
-//	foo.com | [->1.1.1.1 ]         | [->1.1.1.1]                 |  = no action
-//	--------------------------------------------------------------
-//	bar.com |                      | [->191.1.1.1, ->190.1.1.1]  |  = create (bar.com [-> 190.1.1.1])
-//	--------------------------------------------------------------
-//	dog.com | [->1.1.1.2]          |                             |  = delete (dog.com [-> 1.1.1.2])
-//	--------------------------------------------------------------
-//	cat.com | [->::1, ->1.1.1.3]   | [->1.1.1.3]                 |  = update old (cat.com [-> ::1, -> 1.1.1.3]) new (cat.com [-> 1.1.1.3])
-//	--------------------------------------------------------------
-//	big.com | [->1.1.1.4]          | [->ing.elb.com]             |  = update old (big.com [-> 1.1.1.4]) new (big.com [-> ing.elb.com])
-//	--------------------------------------------------------------
-//	"=", i.e. result of calculation relies on supplied ConflictResolver
-type planTable struct {
-	rows     map[planKey]*planTableRow
-	resolver plan.ConflictResolver
-}
+func (k recordKey) String() string { return k.name + " " + k.recordType }
 
-func newPlanTable() planTable { // TODO: make resolver configurable
-	return planTable{map[planKey]*planTableRow{}, plan.PerResource{}}
-}
-
-// planTableRow represents a set of current and desired domain resource records.
-type planTableRow struct {
-	// current corresponds to the records currently occupying dns name on the dns provider. More than one record may
-	// be represented here: for example A and AAAA. If the current domain record is a CNAME, no other record types
-	// are allowed per [RFC 1034 3.6.2]
-	//
-	// [RFC 1034 3.6.2]: https://datatracker.ietf.org/doc/html/rfc1034#autoid-15
-	current []*endpoint.Endpoint
-	// candidates corresponds to the list of records which would like to have this dnsName.
-	candidates []*endpoint.Endpoint
-	// records is a grouping of current and candidates by record type, for example A, AAAA, CNAME.
-	records map[string]*domainEndpoints
-}
-
-// domainEndpoints is a grouping of current, which are existing records from the registry, and candidates,
-// which are desired records from the source. All records in this grouping have the same record type.
-type domainEndpoints struct {
-	// current corresponds to existing record from the registry. Maybe nil if no current record of the type exists.
-	current []*endpoint.Endpoint
-	// candidates corresponds to the list of records which would like to have this dnsName.
-	candidates []*endpoint.Endpoint
-}
-
-func (t planTableRow) String() string {
-	return fmt.Sprintf("planTableRow{current=%v, candidates=%v}", t.current, t.candidates)
-}
-
-func (t planTable) addCurrent(e *endpoint.Endpoint) {
-	key := t.newPlanKey(e)
-	t.rows[key].current = append(t.rows[key].current, e)
-	t.rows[key].records[e.RecordType].current = append(t.rows[key].records[e.RecordType].current, e)
-}
-
-func (t planTable) addCandidate(e *endpoint.Endpoint) {
-	key := t.newPlanKey(e)
-	t.rows[key].candidates = append(t.rows[key].candidates, e)
-	t.rows[key].records[e.RecordType].candidates = append(t.rows[key].records[e.RecordType].candidates, e)
-}
-
-func (t *planTable) newPlanKey(e *endpoint.Endpoint) planKey {
-	key := planKey{
-		dnsName:       normalizeDNSName(e.DNSName),
+func keyOf(e *endpoint.Endpoint) recordKey {
+	return recordKey{
+		name:          strings.TrimSuffix(strings.TrimSpace(strings.ToLower(e.DNSName)), "."),
+		recordType:    e.RecordType,
 		setIdentifier: e.SetIdentifier,
 	}
-
-	if _, ok := t.rows[key]; !ok {
-		t.rows[key] = &planTableRow{
-			records: make(map[string]*domainEndpoints),
-		}
-	}
-
-	if _, ok := t.rows[key].records[e.RecordType]; !ok {
-		t.rows[key].records[e.RecordType] = &domainEndpoints{}
-	}
-
-	return key
 }
 
-type DomainEndpoints struct {
-	// current corresponds to existing record from the registry. Maybe nil if no current record of the type exists.
-	current []*endpoint.Endpoint
-	// candidates corresponds to the list of records which would like to have this dnsName.
-	candidates []*endpoint.Endpoint
+// mergeRecords combines records with the same key into one endpoint per record
+// set. Some providers return an endpoint per value, but cloud providers write a
+// whole set at once, so separate endpoints would overwrite each other.
+func mergeRecords(records []*endpoint.Endpoint) []*endpoint.Endpoint {
+	sets := map[recordKey]*endpoint.Endpoint{}
+	var merged []*endpoint.Endpoint
+	for _, record := range records {
+		set, ok := sets[keyOf(record)]
+		if !ok {
+			set = record.DeepCopy()
+			set.Targets = nil
+			sets[keyOf(record)] = set
+			merged = append(merged, set)
+		}
+		for _, target := range record.Targets {
+			if findTarget(set, target) == -1 {
+				set.Targets = append(set.Targets, target)
+			}
+		}
+	}
+	return merged
 }
 
-func ResolveRecordTypes(_ planKey, row *planTableRow) map[string]*DomainEndpoints {
-	recordsByType := make(map[string]*DomainEndpoints)
-
-	// add current records
-	for _, current := range row.current {
-		if _, ok := recordsByType[current.RecordType]; !ok {
-			recordsByType[current.RecordType] = &DomainEndpoints{}
-		}
-		recordsByType[current.RecordType].current = append(recordsByType[current.RecordType].current, current)
-	}
-
-	// add candidates
-	for _, candidate := range row.candidates {
-		if _, ok := recordsByType[candidate.RecordType]; !ok {
-			recordsByType[candidate.RecordType] = &DomainEndpoints{}
-		}
-		recordsByType[candidate.RecordType].candidates = append(recordsByType[candidate.RecordType].candidates, candidate)
-	}
-
-	return recordsByType
-
+// planInput describes a target. All record lists have one endpoint per record set.
+type planInput struct {
+	// desired are the records the target should have.
+	desired []*endpoint.Endpoint
+	// existing are all records in the target, except for marks. Those that are not
+	// managed are only used to find conflicts.
+	existing []*endpoint.Endpoint
+	// managed reports whether the record filter lets us change an existing record.
+	managed func(*endpoint.Endpoint) bool
+	// owned is nil for targets that are not shared with others.
+	owned *ownership
+	// deleteOrphaned deletes our records that are missing from desired.
+	deleteOrphaned bool
 }
 
-func disjoin(a, b []*endpoint.Endpoint) []*endpoint.Endpoint {
-	// Returns a new slice containing elements that are in a but not in b.
-	// This is used to find records that should be deleted.
-	m := make(map[string]bool)
-	for _, item := range b {
-		m[item.String()] = true
+// targetPlan is applied in the order of its fields. A mark exists for as long as
+// its record does, so that a failure part-way never leaves a record of ours that
+// we do not recognise as our own.
+type targetPlan struct {
+	addMarks    []*endpoint.Endpoint
+	records     *plan.Changes
+	removeMarks []*endpoint.Endpoint
+	conflicts   []string
+}
+
+// calculate returns the changes that make a target match desired without touching
+// records that are not ours.
+func calculate(in planInput) targetPlan {
+	existing := map[recordKey]*endpoint.Endpoint{}
+	byName := map[string][]*endpoint.Endpoint{}
+	for _, e := range in.existing {
+		existing[keyOf(e)] = e
+		byName[keyOf(e).name] = append(byName[keyOf(e).name], e)
+	}
+	wanted := map[recordKey]bool{}
+	for _, d := range in.desired {
+		wanted[keyOf(d)] = true
 	}
 
-	var result []*endpoint.Endpoint
-	for _, item := range a {
-		if !m[item.String()] {
-			result = append(result, item)
+	result := targetPlan{records: &plan.Changes{}}
+	deleted := map[recordKey]bool{}
+	if in.deleteOrphaned {
+		for _, e := range in.existing {
+			if key := keyOf(e); !wanted[key] && in.managed(e) && in.owned.owns(key) {
+				deleted[key] = true
+				result.records.Delete = append(result.records.Delete, e)
+			}
 		}
+	}
+
+	for _, d := range in.desired {
+		key := keyOf(d)
+		current, exists := existing[key]
+		if reason := in.conflict(d, current, byName[key.name], deleted); reason != "" {
+			result.conflicts = append(result.conflicts, fmt.Sprintf("%s: %s", key, reason))
+			continue
+		}
+		switch {
+		case !exists:
+			if in.owned != nil && !in.owned.owns(key) {
+				if mark := in.owned.newMark(d); existing[keyOf(mark)] != nil {
+					result.conflicts = append(result.conflicts, fmt.Sprintf("%s: the name of its ownership mark, %s, is in use", key, mark.DNSName))
+					continue
+				}
+				result.addMarks = append(result.addMarks, in.owned.newMark(d))
+			}
+			result.records.Create = append(result.records.Create, d)
+		case needsUpdate(d, current):
+			result.records.UpdateOld = append(result.records.UpdateOld, current)
+			result.records.UpdateNew = append(result.records.UpdateNew, withCurrentSpelling(d, current))
+		}
+	}
+
+	if in.owned != nil {
+		for key, mark := range in.owned.marks {
+			gone := deleted[key] || existing[key] == nil && !wanted[key]
+			if gone && in.owned.owns(key) {
+				result.removeMarks = append(result.removeMarks, mark)
+			}
+		}
+		slices.SortFunc(result.removeMarks, func(a, b *endpoint.Endpoint) int { return strings.Compare(a.DNSName, b.DNSName) })
 	}
 	return result
 }
 
-// Calculate computes the actions needed to move current state towards desired
-// state. It then passes those changes to the current policy for further
-// processing. It returns a copy of Plan with the changes populated.
-func Calculate(p *plan.Plan) *plan.Plan {
-	t := newPlanTable()
-
-	if p.DomainFilter == nil {
-		p.DomainFilter = endpoint.MatchAllDomainFilters(nil)
-	}
-
-	for _, current := range filterRecordsForPlan(p.Current, p.DomainFilter, p.ManagedRecords, p.ExcludeRecords) {
-		t.addCurrent(current)
-	}
-	for _, desired := range filterRecordsForPlan(p.Desired, p.DomainFilter, p.ManagedRecords, p.ExcludeRecords) {
-		t.addCandidate(desired)
-	}
-
-	changes := &plan.Changes{}
-
-	for key, row := range t.rows {
-		// dns name not taken
-		if len(row.current) == 0 {
-			recordsByType := ResolveRecordTypes(key, row)
-			for _, records := range recordsByType {
-				if len(records.candidates) > 0 {
-					changes.Create = append(changes.Create, records.candidates...)
-				}
-			}
+// conflict returns why a desired record cannot be written, or an empty string.
+func (in planInput) conflict(desired, current *endpoint.Endpoint, sameName []*endpoint.Endpoint, deleted map[recordKey]bool) string {
+	key := keyOf(desired)
+	if !in.owned.owns(key) {
+		if current != nil {
+			return "already exists and is not owned by " + in.owned.owner
 		}
-
-		// dns name released or possibly owned by a different external dns
-		if len(row.current) > 0 && len(row.candidates) == 0 {
-			changes.Delete = append(changes.Delete, row.current...)
-		}
-
-		// dns name is taken
-		if len(row.current) > 0 && len(row.candidates) > 0 {
-			// Check if current and candidates are identical
-			if len(disjoin(row.current, row.candidates)) == 0 && len(disjoin(row.candidates, row.current)) == 0 {
-				log.Debugf("No changes needed for %s", key.dnsName)
-				continue
-			}
-
-			changes.Delete = append(changes.Delete, disjoin(row.current, row.candidates)...) // Remove extra records
-			changes.Create = append(changes.Create, disjoin(row.candidates, row.current)...) // Add missing records
+		if mark := in.owned.marks[key]; mark != nil {
+			return "is reserved by owner " + markOwner(mark)
 		}
 	}
-
-	for _, pol := range p.Policies {
-		changes = pol.Apply(changes)
-	}
-
-	// filter out updates this external dns does not have ownership claim over
-	if p.OwnerID != "" {
-		changes.Delete = endpoint.FilterEndpointsByOwnerID(p.OwnerID, changes.Delete)
-		changes.Delete = endpoint.RemoveDuplicates(changes.Delete)
-		changes.UpdateOld = endpoint.FilterEndpointsByOwnerID(p.OwnerID, changes.UpdateOld)
-		changes.UpdateNew = endpoint.FilterEndpointsByOwnerID(p.OwnerID, changes.UpdateNew)
-	}
-
-	plan := &plan.Plan{
-		Current: p.Current,
-		Desired: p.Desired,
-		Changes: changes,
-		// The default for ExternalDNS is to always only consider A/AAAA and CNAMEs.
-		// Everything else is an add on or something to be considered.
-		ManagedRecords: []string{endpoint.RecordTypeA, endpoint.RecordTypeAAAA, endpoint.RecordTypeCNAME, "SOA"},
-	}
-
-	return plan
-}
-
-// filterRecordsForPlan removes records that are not relevant to the planner.
-// Currently this just removes TXT records to prevent them from being
-// deleted erroneously by the planner (only the TXT registry should do this.)
-//
-// Per RFC 1034, CNAME records conflict with all other records - it is the
-// only record with this property. The behavior of the planner may need to be
-// made more sophisticated to codify this.
-func filterRecordsForPlan(records []*endpoint.Endpoint, domainFilter endpoint.MatchAllDomainFilters, managedRecords, excludeRecords []string) []*endpoint.Endpoint {
-	filtered := []*endpoint.Endpoint{}
-
-	for _, record := range records {
-		// Ignore records that do not match the domain filter provided
-		if !domainFilter.Match(record.DNSName) {
-			log.Debugf("ignoring record %s that does not match domain filter", record.DNSName)
+	for _, other := range sameName {
+		if other == current || deleted[keyOf(other)] {
 			continue
 		}
-		if IsManagedRecord(record.RecordType, managedRecords, excludeRecords) {
-			filtered = append(filtered, record)
+		if isAddress(desired) && isAddress(other) && (key.recordType == endpoint.RecordTypeCNAME) != (other.RecordType == endpoint.RecordTypeCNAME) {
+			return fmt.Sprintf("a CNAME cannot share a name with the existing %s record", other.RecordType)
 		}
 	}
-
-	return filtered
+	return ""
 }
 
-// normalizeDNSName converts a DNS name to a canonical form, so that we can use string equality
-// it: removes space, converts to lower case, ensures there is a trailing dot
-func normalizeDNSName(dnsName string) string {
-	s := strings.TrimSpace(strings.ToLower(dnsName))
-	if !strings.HasSuffix(s, ".") {
-		s += "."
+// isAddress reports whether a record says where a name points to. Whether a CNAME
+// may share its name with other types, such as MX, depends on the provider.
+func isAddress(e *endpoint.Endpoint) bool {
+	return e.RecordType == endpoint.RecordTypeA || e.RecordType == endpoint.RecordTypeAAAA || e.RecordType == endpoint.RecordTypeCNAME
+}
+
+func needsUpdate(desired, current *endpoint.Endpoint) bool {
+	if len(desired.Targets) != len(current.Targets) {
+		return true
 	}
-	return s
-}
-
-func IsManagedRecord(record string, managedRecords, excludeRecords []string) bool {
-	for _, r := range excludeRecords {
-		if record == r {
-			return false
+	for _, target := range desired.Targets {
+		if findTarget(current, target) == -1 {
+			return true
 		}
 	}
-	for _, r := range managedRecords {
-		if record == r {
+	if desired.RecordTTL.IsConfigured() && desired.RecordTTL != current.RecordTTL {
+		return true
+	}
+	return hasPropertyNotIn(desired, current) || hasPropertyNotIn(current, desired)
+}
+
+func hasPropertyNotIn(a, b *endpoint.Endpoint) bool {
+	for _, property := range a.ProviderSpecific {
+		if value, _ := b.GetProviderSpecificProperty(property.Name); value != property.Value {
 			return true
 		}
 	}
 	return false
+}
+
+// withCurrentSpelling returns desired with unchanged targets written as the
+// provider returned them. Providers match values by exact text, and would
+// otherwise replace a value that only differs in case or quoting.
+func withCurrentSpelling(desired, current *endpoint.Endpoint) *endpoint.Endpoint {
+	updated := desired.DeepCopy()
+	for i, target := range updated.Targets {
+		if j := findTarget(current, target); j != -1 {
+			updated.Targets[i] = current.Targets[j]
+		}
+	}
+	return updated
+}
+
+func findTarget(e *endpoint.Endpoint, target string) int {
+	want := canonicalTarget(e.RecordType, target)
+	return slices.IndexFunc(e.Targets, func(t string) bool {
+		return canonicalTarget(e.RecordType, t) == want
+	})
+}
+
+// canonicalTarget returns a form of target that is equal for equivalent values.
+func canonicalTarget(recordType, target string) string {
+	if recordType == endpoint.RecordTypeTXT {
+		return providers.UnquoteTXT(target)
+	}
+	if addr, err := netip.ParseAddr(target); err == nil {
+		return addr.String()
+	}
+	return strings.TrimSuffix(strings.ToLower(strings.Join(strings.Fields(target), " ")), ".")
 }

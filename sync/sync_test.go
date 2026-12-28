@@ -30,7 +30,7 @@ func TestNewSynchronizer(t *testing.T) {
 		},
 		Zones: []*config.ZoneConfig{
 			{
-				Name: "example.com",
+				Name: zoneName,
 
 				Source: config.SourceConfig{
 					ProviderConfig: config.ProviderConfig{
@@ -52,8 +52,8 @@ func TestNewSynchronizer(t *testing.T) {
 		},
 	}
 
-	// First sync should create all records
-	test(t, *cfg, 11, 0, 0)
+	// First sync should create all 4 record sets (11 values)
+	test(t, *cfg, 4, 0, 0)
 	// Second sync should not create any records, but should update the serial
 	test(t, *cfg, 0, 0, 0)
 

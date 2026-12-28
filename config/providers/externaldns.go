@@ -17,11 +17,11 @@ limitations under the License.
 */
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/route53"
 	"github.com/flanksource/dns-sync/config"
 
 	"sigs.k8s.io/external-dns/endpoint"
@@ -31,13 +31,11 @@ import (
 	"sigs.k8s.io/external-dns/provider/akamai"
 	"sigs.k8s.io/external-dns/provider/alibabacloud"
 	"sigs.k8s.io/external-dns/provider/azure"
-	"sigs.k8s.io/external-dns/provider/cloudflare"
 	"sigs.k8s.io/external-dns/provider/coredns"
 	"sigs.k8s.io/external-dns/provider/digitalocean"
 	"sigs.k8s.io/external-dns/provider/exoscale"
 	"sigs.k8s.io/external-dns/provider/godaddy"
 	"sigs.k8s.io/external-dns/provider/google"
-	"sigs.k8s.io/external-dns/provider/ibmcloud"
 	"sigs.k8s.io/external-dns/provider/inmemory"
 	"sigs.k8s.io/external-dns/provider/ns1"
 	"sigs.k8s.io/external-dns/provider/oci"
@@ -46,11 +44,13 @@ import (
 	"sigs.k8s.io/external-dns/provider/pihole"
 	"sigs.k8s.io/external-dns/provider/plural"
 	"sigs.k8s.io/external-dns/provider/rfc2136"
-	"sigs.k8s.io/external-dns/provider/tencentcloud"
 	"sigs.k8s.io/external-dns/provider/transip"
 )
 
-func GetProvider(ctx context.Context, spec config.ProviderConfig, domainFilter endpoint.DomainFilter, zoneIDFilter provider.ZoneIDFilter, dryRun bool) (provider.Provider, error) {
+const azureMaxRetries = 3
+
+// GetProvider returns the provider that spec configures.
+func GetProvider(ctx context.Context, spec config.ProviderConfig, domainFilter *endpoint.DomainFilter, zoneIDFilter provider.ZoneIDFilter, dryRun bool) (provider.Provider, error) {
 	var p provider.Provider
 	var err error
 
@@ -64,15 +64,9 @@ func GetProvider(ctx context.Context, spec config.ProviderConfig, domainFilter e
 		zoneTagFilter := provider.NewZoneTagFilter(awsConfig.ZoneTagFilter)
 		// zoneIdFilter := provider.NewZoneIDFilter(awsConf)
 
-		// Create a simple AWS config map for now
-		// This would need to be enhanced based on the actual AWS provider requirements
-		configs := make(map[string]aws.Config)
-		defaultConfig := aws.Config{}
-		configs["default"] = defaultConfig
-
-		clients := make(map[string]awsProvider.Route53API, len(configs))
-		for profile, config := range configs {
-			clients[profile] = route53.NewFromConfig(config)
+		clients, err := newRoute53Clients(ctx, awsConfig)
+		if err != nil {
+			return nil, err
 		}
 
 		p, err = awsProvider.NewAWSProvider(
@@ -82,10 +76,10 @@ func GetProvider(ctx context.Context, spec config.ProviderConfig, domainFilter e
 				ZoneTypeFilter:        zoneTypeFilter,
 				ZoneTagFilter:         zoneTagFilter,
 				ZoneMatchParent:       awsConfig.ZoneMatchParent,
-				BatchChangeSize:       awsConfig.BatchChangeSize,
-				BatchChangeSizeBytes:  awsConfig.BatchChangeSizeBytes,
-				BatchChangeSizeValues: awsConfig.BatchChangeSizeValues,
-				BatchChangeInterval:   awsConfig.BatchChangeInterval,
+				BatchChangeSize:       cmp.Or(awsConfig.BatchChangeSize, 1000),
+				BatchChangeSizeBytes:  cmp.Or(awsConfig.BatchChangeSizeBytes, 32000),
+				BatchChangeSizeValues: cmp.Or(awsConfig.BatchChangeSizeValues, 1000),
+				BatchChangeInterval:   cmp.Or(awsConfig.BatchChangeInterval, time.Second),
 				EvaluateTargetHealth:  awsConfig.EvaluateTargetHealth,
 				PreferCNAME:           awsConfig.PreferCNAME,
 				DryRun:                dryRun,
@@ -93,7 +87,10 @@ func GetProvider(ctx context.Context, spec config.ProviderConfig, domainFilter e
 			},
 			clients,
 		)
-		return p, err
+		if err != nil {
+			return nil, err
+		}
+		return route53Provider{p}, nil
 	}
 
 	// Azure Provider
@@ -109,6 +106,7 @@ func GetProvider(ctx context.Context, spec config.ProviderConfig, domainFilter e
 			azureConfig.ClientID,
 			azureConfig.ActiveDirectoryAuthorityHost,
 			azureConfig.ZonesCacheDuration,
+			azureMaxRetries,
 			dryRun,
 		)
 		return p, err
@@ -117,20 +115,11 @@ func GetProvider(ctx context.Context, spec config.ProviderConfig, domainFilter e
 	// Cloudflare Provider
 	if spec.Cloudflare != nil {
 		cfConfig := spec.Cloudflare
-		p, err = cloudflare.NewCloudFlareProvider(
-			domainFilter,
-			zoneIDFilter,
-			cfConfig.Proxied,
-			dryRun,
-			cfConfig.DNSRecordsPerPage,
-			cfConfig.RegionKey,
-			cloudflare.CustomHostnamesConfig{
-				Enabled:              cfConfig.CustomHostnames,
-				MinTLSVersion:        cfConfig.CustomHostnamesMinTLSVersion,
-				CertificateAuthority: cfConfig.CustomHostnamesCertificateAuthority,
-			},
-		)
-		return p, err
+		p, err = newCloudflareProvider(ctx, cfConfig, domainFilter, zoneIDFilter, dryRun)
+		if err != nil {
+			return nil, err
+		}
+		return cloudflareProvider{p}, nil
 	}
 
 	// Google Provider
@@ -344,32 +333,8 @@ func GetProvider(ctx context.Context, spec config.ProviderConfig, domainFilter e
 		return p, err
 	}
 
-	// TencentCloud Provider
-	if spec.TencentCloud != nil {
-		tencentConfig := spec.TencentCloud
-		p, err = tencentcloud.NewTencentCloudProvider(
-			domainFilter,
-			zoneIDFilter,
-			tencentConfig.ConfigFile,
-			tencentConfig.ZoneType,
-			dryRun,
-		)
-		return p, err
-	}
-
-	// IBMCloud Provider
-	if spec.IBMCloud != nil {
-		ibmConfig := spec.IBMCloud
-		// Note: endpointsSource would need to be passed from outside or created here
-		p, err = ibmcloud.NewIBMCloudProvider(
-			ibmConfig.ConfigFile,
-			domainFilter,
-			zoneIDFilter,
-			nil, // endpointsSource - this would need to be handled appropriately
-			ibmConfig.Proxied,
-			dryRun,
-		)
-		return p, err
+	if spec.IBMCloud != nil || spec.TencentCloud != nil {
+		return nil, fmt.Errorf("the %s provider was removed from external-dns and is no longer supported", spec.String())
 	}
 
 	// CoreDNS Provider

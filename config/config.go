@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -30,7 +31,15 @@ type Config struct {
 	Sync SyncConfig `yaml:"sync" json:"sync"`
 }
 
-type Spec Config
+const defaultMaxDeletes = 5
+
+// DeleteLimit returns how many record sets a sync may delete from a target.
+func (s SyncConfig) DeleteLimit() int {
+	if s.MaxDeletes == nil {
+		return defaultMaxDeletes
+	}
+	return *s.MaxDeletes
+}
 
 // SyncConfig contains synchronization settings
 type SyncConfig struct {
@@ -48,6 +57,9 @@ type SyncConfig struct {
 
 	// Remove records from target that don't exist in source
 	DeleteOrphaned bool `yaml:"delete_orphaned" json:"delete_orphaned"`
+
+	// Refuse to change a target if that would delete more record sets than this. Defaults to 5
+	MaxDeletes *int `yaml:"max_deletes,omitempty" json:"max_deletes,omitempty"`
 
 	// Override TTL for all records (0 = use source TTL)
 	RecordTTL uint32 `yaml:"record_ttl" json:"record_ttl"`
@@ -93,6 +105,11 @@ type ProviderConfig struct {
 	Webhook      *WebhookProviderConfig      `yaml:"webhook,omitempty" json:"webhook,omitempty"`
 	InMemory     *InMemoryProviderConfig     `yaml:"inmemory,omitempty" json:"inmemory,omitempty"`
 	File         *FileProviderConfig         `yaml:"file,omitempty" json:"file,omitempty"`
+}
+
+// NeedsOwner reports whether the provider holds zones that others also write to.
+func (p ProviderConfig) NeedsOwner() bool {
+	return p.File == nil && p.InMemory == nil
 }
 
 func (p ProviderConfig) String() string {
@@ -158,6 +175,10 @@ type RecordFilterConfig struct {
 
 // ZoneConfig defines a zone to synchronize (legacy format)
 type ZoneConfig struct {
+	// Identifies the records this zone configuration creates in cloud targets. Only records
+	// marked with it are changed or deleted. Required when a target is a cloud provider
+	Owner string `yaml:"owner,omitempty" json:"owner,omitempty"`
+
 	// Zone name
 	Name string `yaml:"name" json:"name"`
 
@@ -183,20 +204,39 @@ func Load(configFile string) (*Config, error) {
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
 	}
 
-	d, _ := yaml.Marshal(config)
-	fmt.Println(string(d))
-
 	// Set defaults
 	if err := setDefaults(&config); err != nil {
 		return nil, fmt.Errorf("failed to set defaults: %w", err)
 	}
 
-	// // Validate configuration
-	// if err := validate(&config); err != nil {
-	// 	return nil, fmt.Errorf("invalid configuration: %w", err)
-	// }
+	if err := validate(&config); err != nil {
+		return nil, fmt.Errorf("invalid configuration: %w", err)
+	}
 
 	return &config, nil
+}
+
+// An owner is stored in a comma-separated list of key=value pairs.
+var validOwner = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+func validate(config *Config) error {
+	if limit := config.Sync.DeleteLimit(); limit < 0 {
+		return fmt.Errorf("sync.max_deletes: must not be negative, got %d", limit)
+	}
+	for i, zone := range config.Zones {
+		if zone.Name == "" && len(zone.Source.DomainFilter.Filters) == 0 {
+			return fmt.Errorf("zones[%d]: name is required, it limits which records are synced", i)
+		}
+		if zone.Owner != "" && !validOwner.MatchString(zone.Owner) {
+			return fmt.Errorf("zones[%d]: owner %q may only contain letters, digits, dots, dashes and underscores", i, zone.Owner)
+		}
+		for _, target := range zone.Targets {
+			if target.NeedsOwner() && zone.Owner == "" {
+				return fmt.Errorf("zones[%d] (%s): owner is required for the %s target, dns-sync only changes records it owns", i, zone.Name, target.String())
+			}
+		}
+	}
+	return nil
 }
 
 // setDefaults applies default values to the configuration

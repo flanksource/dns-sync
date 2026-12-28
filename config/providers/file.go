@@ -23,11 +23,11 @@ import (
 // fileProvider implements the external-dns Provider interface for reading DNS records from BIND zone files
 type fileProvider struct {
 	config       config.FileProviderConfig
-	domainFilter endpoint.DomainFilter
+	domainFilter *endpoint.DomainFilter
 }
 
 // NewFileProvider creates a new file-based DNS provider
-func NewFileProvider(config config.FileProviderConfig, domainFilter endpoint.DomainFilter) provider.Provider {
+func NewFileProvider(config config.FileProviderConfig, domainFilter *endpoint.DomainFilter) provider.Provider {
 	return &fileProvider{
 		config:       config,
 		domainFilter: domainFilter,
@@ -153,8 +153,7 @@ func (f *fileProvider) convertRRToEndpoint(rr dns.RR) (*endpoint.Endpoint, error
 	case *dns.MX:
 		targets = []string{fmt.Sprintf("%d %s", rr.Preference, strings.TrimSuffix(rr.Mx, "."))}
 	case *dns.TXT:
-		// Join all TXT strings
-		targets = []string{strings.Join(rr.Txt, "")}
+		targets = []string{unescapeTXT(rr.Txt, zoneFileEscapeBase)}
 	case *dns.SRV:
 		targets = []string{fmt.Sprintf("%d %d %d %s", rr.Priority, rr.Weight, rr.Port, strings.TrimSuffix(rr.Target, "."))}
 	case *dns.NS:
@@ -301,7 +300,7 @@ func (f *fileProvider) endpointToRRs(endpoint *endpoint.Endpoint) []dns.RR {
 		case "TXT":
 			rrs = append(rrs, &dns.TXT{
 				Hdr: header,
-				Txt: []string{target},
+				Txt: escapeTXT(target, zoneFileEscapeBase),
 			})
 		case "SRV":
 			parts := strings.Fields(target)
@@ -388,15 +387,7 @@ func (f *fileProvider) recordsMatch(rr1, rr2 dns.RR) bool {
 		return cname1.Target == cname2.Target
 	case *dns.TXT:
 		txt1, txt2 := rr1.(*dns.TXT), rr2.(*dns.TXT)
-		if len(txt1.Txt) != len(txt2.Txt) {
-			return false
-		}
-		for i, txt := range txt1.Txt {
-			if txt != txt2.Txt[i] {
-				return false
-			}
-		}
-		return true
+		return unescapeTXT(txt1.Txt, zoneFileEscapeBase) == unescapeTXT(txt2.Txt, zoneFileEscapeBase)
 	case *dns.NS:
 		ns1, ns2 := rr1.(*dns.NS), rr2.(*dns.NS)
 		return ns1.Ns == ns2.Ns
