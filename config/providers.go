@@ -3,6 +3,8 @@ package config
 import (
 	"regexp"
 	"time"
+
+	"github.com/flanksource/commons-db/types"
 )
 
 // AWSProviderConfig contains AWS Route53 specific configuration
@@ -86,6 +88,12 @@ type AzureProviderConfig struct {
 
 // CloudflareProviderConfig contains Cloudflare specific configuration
 type CloudflareProviderConfig struct {
+	// API token. It is resolved again for every sync. Defaults to the CF_API_TOKEN environment variable
+	APIToken *types.EnvVar `yaml:"api_token,omitempty" json:"api_token,omitempty"`
+
+	// URL of a proxy to use instead of the Cloudflare API, including the /client/v4 path
+	BaseURL string `yaml:"base_url,omitempty" json:"base_url,omitempty"`
+
 	// When using the Cloudflare provider, specify if the proxy mode must be enabled (default: disabled)
 	Proxied bool `yaml:"proxied" json:"proxied"`
 

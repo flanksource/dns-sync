@@ -1,0 +1,21 @@
+# Zone file -> Azure DNS (public zones)
+#
+#   dns-sync -config examples/azure.yaml -once -dry-run
+zones:
+  - name: example.com
+    owner: dns-sync # marks the records dns-sync creates; it never changes any others
+    source:
+      file:
+        path: examples/example.com.zone
+      # Only read this zone.
+      domainFilter:
+        filters: ["example.com"]
+    targets:
+      - azure:
+          config_file: /etc/dns-sync/azure.json # required, holds the credentials
+          # These override the values in config_file.
+          subscription_id: 00000000-0000-0000-0000-000000000000
+          resource_group: dns-resources
+    record_filter:
+      # Azure does not support SRV, or several TXT values for one name, through dns-sync.
+      include_types: ["A", "AAAA", "CNAME", "MX", "TXT"]

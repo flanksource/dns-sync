@@ -4,7 +4,7 @@
 # Global application settings
 log_level: "info" # Log level: debug, info, warn, error
 log_format: "text" # Log format: text, json
-metrics_address: ":7979" # Prometheus metrics server address
+metrics_address: ":7979" # Address that serves /health
 request_timeout: "30s" # Timeout for external API calls
 
 # Synchronization settings
@@ -14,25 +14,27 @@ sync:
   notify_port: 5353 # Port to listen for DNS NOTIFY messages
   dry_run: false # Test mode - shows what would be changed without making changes
   delete_orphaned: true # Remove records from target that don't exist in source
+  max_deletes: 5 # Change nothing if a sync would delete more record sets than this
   record_ttl: 300 # Override TTL for all records (0 = use source TTL)
 
 # Zone configurations
 zones:
   # Example 1: Sync from RFC2136 (BIND) to AWS Route53
   - name: "example.com"
+    owner: "dns-sync" # Marks the records dns-sync creates; it never changes others
 
     # Source configuration (RFC2136/BIND server with TSIG)
     source:
       rfc2136:
-        host: "192.168.1.10"
+        host: ["192.168.1.10"]
         port: 53
-        zone: "example.com"
+        zone: ["example.com"]
         insecure: false
         tsig_key_name: "dns-sync-key"
         tsig_secret: "base64-encoded-secret"
         tsig_secret_alg: "hmac-sha256"
         taxfr: true # Use AXFR for zone transfer
-        min_ttl: 30
+        min_ttl: "30s"
         create_ptr: false
         use_tls: true
         skip_tls_verify: false
@@ -71,6 +73,7 @@ zones:
 
   # Example 2: Sync from PowerDNS to Multiple Providers
   - name: "internal.company.com"
+    owner: "dns-sync" # Marks the records dns-sync creates; it never changes others
 
     # Source configuration (PowerDNS)
     source:
@@ -107,6 +110,7 @@ zones:
 
   # Example 3: Google Cloud DNS with domain filtering
   - name: "gcp.example.org"
+    owner: "dns-sync" # Marks the records dns-sync creates; it never changes others
 
     source:
       google:
@@ -128,6 +132,7 @@ zones:
 
   # Example 4: Multi-provider setup with various sources
   - name: "multi.example.net"
+    owner: "dns-sync" # Marks the records dns-sync creates; it never changes others
 
     source:
       # Akamai source
@@ -161,6 +166,7 @@ zones:
 
   # Example 5: Development/Testing setup
   - name: "dev.example.com"
+    owner: "dns-sync" # Marks the records dns-sync creates; it never changes others
 
     source:
       # CoreDNS/SkyDNS source
@@ -180,12 +186,11 @@ zones:
 
   # Example 6: Enterprise setup with multiple cloud providers
   - name: "enterprise.corp"
+    owner: "dns-sync" # Marks the records dns-sync creates; it never changes others
 
     source:
-      # IBM Cloud source
-      ibmcloud:
-        config_file: "/etc/ibm/config.json"
-        proxied: false
+      google:
+        project: "my-gcp-project"
 
     targets:
       # GoDaddy target
@@ -207,13 +212,9 @@ zones:
           config_file: "/etc/alibabacloud/config.json"
           zone_type: "public"
 
-      # TencentCloud target
-      - tencentcloud:
-          config_file: "/etc/tencentcloud/config.json"
-          zone_type: "public"
-
   # Example 7: Pi-hole and Plural providers
   - name: "homelab.local"
+    owner: "dns-sync" # Marks the records dns-sync creates; it never changes others
 
     source:
       pihole:
@@ -258,6 +259,5 @@ zones:
 # - DNS Zone Contributor role on the target resource groups
 
 # For monitoring and observability:
-# - Metrics are exposed on /metrics endpoint
 # - Logs include structured fields for easy parsing
 # - Health checks available on /health endpoint

@@ -1,0 +1,48 @@
+name: Release check
+
+# Builds the whole release without publishing it. It compiles for every platform,
+# so it only runs for changes that could break a release.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - goreleaser.yaml
+      - Dockerfile.release
+      - go.mod
+      - go.sum
+      - .github/workflows/release.yaml
+      - .github/workflows/release-check.yaml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Release build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+
+      - name: Build the release without publishing it
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: v2.17.0
+          args: release --snapshot --clean
+
+      - name: Run the image
+        run: |
+          image=$(jq -r '[.[] | select(.type == "Docker Image")][0].name' dist/artifacts.json)
+          docker run --rm "$image" -version

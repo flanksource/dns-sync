@@ -1,10 +1,9 @@
 package providers
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"math"
 	"net"
 	"os"
@@ -23,11 +22,11 @@ import (
 // fileProvider implements the external-dns Provider interface for reading DNS records from BIND zone files
 type fileProvider struct {
 	config       config.FileProviderConfig
-	domainFilter endpoint.DomainFilter
+	domainFilter *endpoint.DomainFilter
 }
 
 // NewFileProvider creates a new file-based DNS provider
-func NewFileProvider(config config.FileProviderConfig, domainFilter endpoint.DomainFilter) provider.Provider {
+func NewFileProvider(config config.FileProviderConfig, domainFilter *endpoint.DomainFilter) provider.Provider {
 	return &fileProvider{
 		config:       config,
 		domainFilter: domainFilter,
@@ -36,31 +35,18 @@ func NewFileProvider(config config.FileProviderConfig, domainFilter endpoint.Dom
 
 // Records retrieves all DNS records from the zone file
 func (f *fileProvider) Records(_ context.Context) ([]*endpoint.Endpoint, error) {
-	file, err := os.Open(f.config.Path)
+	records, err := f.parseZoneFile()
 	if err != nil {
-
-		return nil, fmt.Errorf("failed to open zone file %s: %w", f.config.Path, err)
+		return nil, err
 	}
-	defer file.Close()
 
 	var endpoints []*endpoint.Endpoint
-
-	// Create a new zone parser
-	zp := dns.NewZoneParser(file, "", "")
-
-	for rr, ok := zp.Next(); ok; rr, ok = zp.Next() {
+	for _, rr := range records {
 		endpoint, err := f.convertRRToEndpoint(rr)
 		if err != nil {
 			return nil, fmt.Errorf("error converting RR to endpoint: %w", err)
 		}
-
-		if endpoint != nil {
-			endpoints = append(endpoints, endpoint)
-		}
-	}
-
-	if err := zp.Err(); err != nil {
-		return nil, fmt.Errorf("error parsing zone file: %w", err)
+		endpoints = append(endpoints, endpoint)
 	}
 
 	return endpoints, nil
@@ -153,8 +139,7 @@ func (f *fileProvider) convertRRToEndpoint(rr dns.RR) (*endpoint.Endpoint, error
 	case *dns.MX:
 		targets = []string{fmt.Sprintf("%d %s", rr.Preference, strings.TrimSuffix(rr.Mx, "."))}
 	case *dns.TXT:
-		// Join all TXT strings
-		targets = []string{strings.Join(rr.Txt, "")}
+		targets = []string{unescapeTXT(rr.Txt, zoneFileEscapeBase)}
 	case *dns.SRV:
 		targets = []string{fmt.Sprintf("%d %d %d %s", rr.Priority, rr.Weight, rr.Port, strings.TrimSuffix(rr.Target, "."))}
 	case *dns.NS:
@@ -186,14 +171,13 @@ func (f *fileProvider) getDefaultTTL(ttl uint32) uint32 {
 
 // parseZoneFile reads and parses the entire zone file into a slice of DNS resource records
 func (f *fileProvider) parseZoneFile() ([]dns.RR, error) {
-	file, err := os.Open(f.config.Path)
+	content, err := os.ReadFile(f.config.Path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open zone file %s: %w", f.config.Path, err)
 	}
-	defer file.Close()
 
 	var records []dns.RR
-	zp := dns.NewZoneParser(file, "", "")
+	zp := dns.NewZoneParser(bytes.NewReader(content), "", "")
 
 	for rr, ok := zp.Next(); ok; rr, ok = zp.Next() {
 		records = append(records, rr)
@@ -301,7 +285,7 @@ func (f *fileProvider) endpointToRRs(endpoint *endpoint.Endpoint) []dns.RR {
 		case "TXT":
 			rrs = append(rrs, &dns.TXT{
 				Hdr: header,
-				Txt: []string{target},
+				Txt: escapeTXT(target, zoneFileEscapeBase),
 			})
 		case "SRV":
 			parts := strings.Fields(target)
@@ -388,15 +372,7 @@ func (f *fileProvider) recordsMatch(rr1, rr2 dns.RR) bool {
 		return cname1.Target == cname2.Target
 	case *dns.TXT:
 		txt1, txt2 := rr1.(*dns.TXT), rr2.(*dns.TXT)
-		if len(txt1.Txt) != len(txt2.Txt) {
-			return false
-		}
-		for i, txt := range txt1.Txt {
-			if txt != txt2.Txt[i] {
-				return false
-			}
-		}
-		return true
+		return unescapeTXT(txt1.Txt, zoneFileEscapeBase) == unescapeTXT(txt2.Txt, zoneFileEscapeBase)
 	case *dns.NS:
 		ns1, ns2 := rr1.(*dns.NS), rr2.(*dns.NS)
 		return ns1.Ns == ns2.Ns
@@ -417,19 +393,15 @@ func (f *fileProvider) recordsMatch(rr1, rr2 dns.RR) bool {
 func (f *fileProvider) writeZoneFile(records []dns.RR) error {
 	// Create a backup of the original file
 	backupPath := f.config.Path + ".backup." + time.Now().Format("20060102-150405")
-	if err := f.copyFile(f.config.Path, backupPath); err != nil {
+	original, err := os.ReadFile(f.config.Path)
+	if err != nil {
+		return fmt.Errorf("failed to read zone file: %w", err)
+	}
+	if err := os.WriteFile(backupPath, original, 0o600); err != nil { // #nosec G703 -- the operator chooses the zone file
 		return fmt.Errorf("failed to create backup: %w", err)
 	}
 
-	// Write the new zone file
-	file, err := os.Create(f.config.Path)
-	if err != nil {
-		return fmt.Errorf("failed to create zone file: %w", err)
-	}
-	defer file.Close()
-
-	writer := bufio.NewWriter(file)
-	defer writer.Flush()
+	writer := &strings.Builder{}
 
 	// Write zone file header
 	fmt.Fprintf(writer, "; Zone file updated by dns-sync at %s\n", time.Now().Format(time.RFC3339))
@@ -486,23 +458,9 @@ func (f *fileProvider) writeZoneFile(records []dns.RR) error {
 		}
 	}
 
+	// Writing to an existing file keeps its permissions.
+	if err := os.WriteFile(f.config.Path, []byte(writer.String()), 0o600); err != nil {
+		return fmt.Errorf("failed to write zone file, the previous version is in %s: %w", backupPath, err)
+	}
 	return nil
-}
-
-// copyFile creates a backup copy of a file
-func (f *fileProvider) copyFile(src, dst string) error {
-	srcFile, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer srcFile.Close()
-
-	dstFile, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer dstFile.Close()
-
-	_, err = io.Copy(dstFile, srcFile)
-	return err
 }

@@ -1,0 +1,19 @@
+# Zone file -> AWS Route53
+#
+# Uses the standard AWS credential sources, such as AWS_PROFILE.
+#
+#   dns-sync -config examples/route53.yaml -once -dry-run
+zones:
+  - name: example.com
+    owner: dns-sync # marks the records dns-sync creates; it never changes any others
+    source:
+      file:
+        path: examples/example.com.zone
+      # Only read this hosted zone.
+      domainFilter:
+        filters: ["example.com"]
+    targets:
+      - aws:
+          zone_type: public # public or private
+    record_filter:
+      include_types: ["A", "AAAA", "CNAME", "MX", "TXT"]

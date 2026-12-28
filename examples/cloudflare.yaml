@@ -1,0 +1,20 @@
+# Zone file -> Cloudflare
+#
+#   export CF_API_TOKEN=...   # permissions: Zone:Read, DNS:Edit
+#   dns-sync -config examples/cloudflare.yaml -once -dry-run
+zones:
+  - name: example.com
+    owner: dns-sync # marks the records dns-sync creates; it never changes any others
+    source:
+      file:
+        path: examples/example.com.zone
+      # Only read this zone.
+      domainFilter:
+        filters: ["example.com"]
+    targets:
+      - cloudflare:
+          proxied: false # true routes traffic through Cloudflare's proxy
+          dns_records_per_page: 100
+    record_filter:
+      # Cloudflare does not support MX or SRV through dns-sync.
+      include_types: ["A", "AAAA", "CNAME", "TXT"]
